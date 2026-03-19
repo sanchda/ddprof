@@ -23,7 +23,10 @@
 #include "unwind_state.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <ctime>
+#include <cstring>
+#include <string>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -32,6 +35,52 @@ static constexpr std::chrono::seconds k_export_timeout{60};
 namespace ddprof {
 
 namespace {
+
+std::string bytes_to_hex(const uint8_t *data, size_t len) {
+  static constexpr char kHexDigits[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(len == 0 ? 0 : (len * 3) - 1);
+  for (size_t i = 0; i < len; ++i) {
+    if (i != 0) {
+      out.push_back(' ');
+    }
+    const uint8_t byte = data[i];
+    out.push_back(kHexDigits[byte >> 4]);
+    out.push_back(kHexDigits[byte & 0x0f]);
+  }
+  return out;
+}
+
+void log_mmap2_debug_details(const perf_event_mmap2 *map) {
+  static constexpr size_t kMaxDumpBytes = 64;
+  static constexpr size_t kMinSampleIdSize = sizeof(uint64_t);
+
+  const size_t record_size = map->header.size;
+  const size_t filename_offset = offsetof(perf_event_mmap2, filename);
+  if (record_size < filename_offset) {
+    LG_DBG("[MMAP2] malformed record: size=%zu smaller than filename offset=%zu",
+           record_size, filename_offset);
+    return;
+  }
+
+  const auto *record_bytes = reinterpret_cast<const uint8_t *>(map);
+  const auto *filename_bytes = record_bytes + filename_offset;
+  const size_t payload_size = record_size - filename_offset;
+  const size_t safe_string_size =
+      payload_size > kMinSampleIdSize ? payload_size - kMinSampleIdSize : 0;
+  const size_t filename_len = strnlen(map->filename, safe_string_size);
+  const size_t filename_dump_size = std::min(payload_size, kMaxDumpBytes);
+  const size_t tail_dump_size = std::min(record_size, kMaxDumpBytes);
+
+  LG_DBG("[MMAP2] hdr_size=%zu filename_offset=%zu payload=%zu "
+         "bounded_strlen=%zu sample_id_all=1",
+         record_size, filename_offset, payload_size, filename_len);
+  LG_DBG("[MMAP2] filename_payload_hex=%s",
+         bytes_to_hex(filename_bytes, filename_dump_size).c_str());
+  LG_DBG("[MMAP2] record_tail_hex=%s",
+         bytes_to_hex(record_bytes + record_size - tail_dump_size, tail_dump_size)
+             .c_str());
+}
 
 const DDPROF_STATS s_cycled_stats[] = {
     STATS_UNWIND_AVG_TIME, STATS_AGGREGATION_AVG_TIME, STATS_EVENT_COUNT,
@@ -337,6 +386,7 @@ void ddprof_pr_mmap(DDProfContext &ctx, const perf_event_mmap2 *map,
          map->pid, map->filename, map->addr, map->len, map->pgoff,
          map->prot & PROT_READ ? 'r' : '-', map->prot & PROT_WRITE ? 'w' : '-',
          map->prot & PROT_EXEC ? 'x' : '-', map->maj, map->min, map->ino);
+  log_mmap2_debug_details(map);
   Dso new_dso(map->pid, map->addr, map->addr + map->len - 1, map->pgoff,
               std::string(map->filename), map->ino, map->prot);
   ctx.worker_ctx.us->dso_hdr.maybe_insert_erase_overlap(std::move(new_dso),

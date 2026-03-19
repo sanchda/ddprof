@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
@@ -56,6 +57,177 @@ UniqueFile open_proc_maps(int pid, const char *path_to_proc = "") {
     }
   }
   return f;
+}
+
+UniqueFile open_proc_file(int pid, const char *path_to_proc,
+                          const char *proc_file_name) {
+  char proc_filename[PATH_MAX] = {};
+  auto n = snprintf(proc_filename, std::size(proc_filename),
+                    "%s/proc/%d/%s", path_to_proc, pid, proc_file_name);
+  if (n < 0 || n >= static_cast<ssize_t>(std::size(proc_filename))) {
+    return {};
+  }
+
+  UniqueFile f{fopen(proc_filename, "r")};
+  if (!f) {
+    struct stat info;
+    UIDInfo old_uids;
+    if (stat(proc_filename, &info) == 0 &&
+        IsDDResOK(user_override(info.st_uid, info.st_gid, &old_uids))) {
+      f.reset(fopen(proc_filename, "r"));
+      user_override(old_uids.uid, old_uids.gid);
+    }
+  }
+  return f;
+}
+
+std::string decode_mountinfo_field(std::string_view encoded) {
+  std::string decoded;
+  decoded.reserve(encoded.size());
+  for (size_t i = 0; i < encoded.size(); ++i) {
+    if (encoded[i] != '\\' || i + 3 >= encoded.size()) {
+      decoded.push_back(encoded[i]);
+      continue;
+    }
+
+    unsigned value = 0;
+    auto [ptr, ec] = std::from_chars(encoded.data() + i + 1,
+                                     encoded.data() + i + 4, value, 8);
+    if (ec == std::errc{} && ptr == encoded.data() + i + 4) {
+      decoded.push_back(static_cast<char>(value));
+      i += 3;
+      continue;
+    }
+
+    decoded.push_back(encoded[i]);
+  }
+  return decoded;
+}
+
+bool is_path_prefix(std::string_view prefix, std::string_view path) {
+  if (prefix.size() > path.size() || path.compare(0, prefix.size(), prefix) != 0) {
+    return false;
+  }
+  return prefix == "/" || prefix.size() == path.size() ||
+      prefix.back() == '/' || path[prefix.size()] == '/';
+}
+
+std::optional<std::string> rewrite_path_via_mountinfo(std::string_view path_to_proc,
+                                                      pid_t pid,
+                                                      std::string_view filename) {
+  UniqueFile f = open_proc_file(pid, path_to_proc.data(), "mountinfo");
+  if (!f) {
+    LG_DBG("[DSO] Failed to open mountinfo for pid %d", pid);
+    return std::nullopt;
+  }
+
+  std::optional<std::string> best_path;
+  size_t best_root_len = 0;
+  char *line = nullptr;
+  size_t capacity = 0;
+  while (getline(&line, &capacity, f.get()) != -1) {
+    std::string_view mountinfo_line(line);
+    if (!mountinfo_line.empty() && mountinfo_line.back() == '\n') {
+      mountinfo_line.remove_suffix(1);
+    }
+
+    size_t field_start = 0;
+    int field_idx = 0;
+    std::string root;
+    std::string mountpoint;
+    while (field_start <= mountinfo_line.size()) {
+      size_t field_end = mountinfo_line.find(' ', field_start);
+      if (field_end == std::string_view::npos) {
+        field_end = mountinfo_line.size();
+      }
+
+      std::string_view field =
+          mountinfo_line.substr(field_start, field_end - field_start);
+      if (field == "-") {
+        break;
+      }
+      if (field_idx == 3) {
+        root = decode_mountinfo_field(field);
+      } else if (field_idx == 4) {
+        mountpoint = decode_mountinfo_field(field);
+        break;
+      }
+
+      ++field_idx;
+      field_start = field_end + 1;
+    }
+
+    if (root.empty() || mountpoint.empty() || !is_path_prefix(root, filename) ||
+        root.size() < best_root_len) {
+      continue;
+    }
+
+    std::string candidate = mountpoint;
+    if (root != "/") {
+      candidate.append(filename.substr(root.size()));
+    } else {
+      candidate.assign(filename);
+    }
+
+    best_root_len = root.size();
+    best_path = std::move(candidate);
+  }
+  free(line);
+  if (best_path) {
+    LG_DBG("[DSO] mountinfo candidate for pid %d: %s -> %s", pid,
+           std::string(filename).c_str(), best_path->c_str());
+  } else {
+    LG_DBG("[DSO] No mountinfo candidate for pid %d and path %s", pid,
+           std::string(filename).c_str());
+  }
+  return best_path;
+}
+
+std::optional<std::string> find_accessible_path_for_inode(const DsoHdr::DsoMap &map,
+                                                          const Dso &dso) {
+  for (const auto &[_, candidate] : map) {
+    if (candidate._inode != dso._inode || candidate._filename == dso._filename ||
+        candidate._filename.empty()) {
+      continue;
+    }
+
+    inode_t inode = 0;
+    int64_t size = 0;
+    if (get_file_inode(candidate._filename.c_str(), &inode, &size) &&
+        inode == dso._inode) {
+      return candidate._filename;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> find_accessible_path_via_proc_maps(std::string_view path_to_proc,
+                                                              const Dso &dso) {
+  UniqueFile f = open_proc_maps(dso._pid, path_to_proc.data());
+  if (!f) {
+    return std::nullopt;
+  }
+
+  char *line = nullptr;
+  size_t capacity = 0;
+  while (getline(&line, &capacity, f.get()) != -1) {
+    Dso candidate = DsoHdr::dso_from_proc_line(dso._pid, line);
+    if (candidate._inode != dso._inode || candidate._filename.empty() ||
+        candidate._filename == dso._filename) {
+      continue;
+    }
+
+    inode_t inode = 0;
+    int64_t size = 0;
+    if (get_file_inode(candidate._filename.c_str(), &inode, &size) &&
+        inode == dso._inode) {
+      free(line);
+      return candidate._filename;
+    }
+  }
+
+  free(line);
+  return std::nullopt;
 }
 
 bool is_intersection_allowed(const Dso &old_so, const Dso &new_dso) {
@@ -549,6 +721,44 @@ FileInfo DsoHdr::find_file_info(const Dso &dso) {
       LG_DBG("[DSO] inode mismatch for %s", proc_path.c_str());
     }
     return {proc_path, size, inode};
+  }
+
+  if (std::optional<std::string> rewritten_path =
+          rewrite_path_via_mountinfo(_path_to_proc, dso._pid, dso._filename)) {
+    if (get_file_inode(rewritten_path->c_str(), &inode, &size)) {
+      if (inode != dso._inode) {
+        LG_DBG("[DSO] inode mismatch for mountinfo-rewritten %s -> %s",
+               dso._filename.c_str(), rewritten_path->c_str());
+      } else {
+        LG_DBG("[DSO] Rewrote %s -> %s using mountinfo",
+               dso._filename.c_str(), rewritten_path->c_str());
+      }
+      return {std::move(*rewritten_path), size, inode};
+    }
+    LG_DBG("[DSO] mountinfo rewrite path is not stat'able: %s",
+           rewritten_path->c_str());
+  }
+
+  if (std::optional<std::string> proc_maps_path =
+          find_accessible_path_via_proc_maps(_path_to_proc, dso)) {
+    if (get_file_inode(proc_maps_path->c_str(), &inode, &size)) {
+      LG_DBG("[DSO] Reused live proc-maps path for inode %lu: %s -> %s",
+             static_cast<unsigned long>(dso._inode), dso._filename.c_str(),
+             proc_maps_path->c_str());
+      return {std::move(*proc_maps_path), size, inode};
+    }
+  }
+
+  if (auto pid_mapping_it = _pid_map.find(dso._pid); pid_mapping_it != _pid_map.end()) {
+    if (std::optional<std::string> existing_path =
+            find_accessible_path_for_inode(pid_mapping_it->second._map, dso)) {
+      if (get_file_inode(existing_path->c_str(), &inode, &size)) {
+        LG_DBG("[DSO] Reused proc-maps path for inode %lu: %s -> %s",
+               static_cast<unsigned long>(dso._inode), dso._filename.c_str(),
+               existing_path->c_str());
+        return {std::move(*existing_path), size, inode};
+      }
+    }
   }
 
   LG_DBG("[DSO] Unable to find path to %s", dso._filename.c_str());
